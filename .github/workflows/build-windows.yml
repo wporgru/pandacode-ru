@@ -1,0 +1,191 @@
+name: Build Windows RU
+
+on:
+  schedule:
+    # Check for new upstream releases every 6 hours
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (leave empty for latest aicodeking/pandacode release)'
+        required: false
+        default: ''
+        type: string
+      force:
+        description: 'Rebuild and overwrite release assets even if this tag is already published'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-windows-ru
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve latest upstream release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh api repos/aicodeking/pandacode/releases/latest --jq .tag_name)
+          fi
+
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a release tag like v0.3.173, got: $TAG"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_FORCE" = "true" ]; then
+            echo "Force rebuild requested for $TAG"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists in $GITHUB_REPOSITORY — skipping."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream release $TAG detected — will build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-windows:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RELEASE_TARGET: windows-x86_64
+      TRANSCRIBE_CMAKE_ARGS: '-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON'
+      UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+      UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - name: Checkout Russian overlay repo
+        uses: actions/checkout@v4
+        with:
+          path: ru-pack
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Test Russian dictionary and translator
+        working-directory: ru-pack
+        run: npm test
+
+      - name: Clone upstream PandaCode at ${{ needs.check.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "$env:UPSTREAM_TAG" https://github.com/aicodeking/pandacode.git upstream
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream/src-tauri
+
+      - name: Install upstream npm dependencies
+        working-directory: upstream
+        run: npm ci --no-audit --no-fund
+
+      - name: Patch tauri.conf.json for Russian overlay and fork updater
+        run: |
+          node ru-pack/scripts/patch-tauri-conf.mjs upstream "$env:GITHUB_REPOSITORY" ru-pack/updater-pubkey.txt
+
+      - name: Build signed Windows x64 installer
+        working-directory: upstream
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "Missing TAURI_SIGNING_PRIVATE_KEY secret — cannot sign updater artifact."
+          }
+          node scripts/release/build.mjs windows-x86_64
+
+      - name: Verify Russian overlay and updater artifacts
+        run: |
+          $ver = (Get-Content upstream/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $relDir = "upstream/release/$ver"
+          foreach ($f in @("upstream/dist/ru.js", "$relDir/PandaCode-Windows-x64-setup.exe", "$relDir/PandaCode-Windows-x64-setup.exe.sig", "$relDir/PandaCode-Windows-x64-setup.exe.sha256")) {
+            if (-not (Test-Path $f)) { throw "Expected artifact missing: $f" }
+          }
+          $indexHtml = Get-Content upstream/dist/index.html -Raw
+          if ($indexHtml -notmatch '/ru\.js') {
+            throw "upstream/dist/index.html does not reference /ru.js"
+          }
+          Write-Host "Verified dist/ru.js and signed Windows installer in $relDir"
+
+      - name: Generate release notes and latest.json updater manifest
+        working-directory: upstream
+        run: |
+          $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $notesPath = Join-Path $env:RUNNER_TEMP "notes.md"
+          $header = "Русская сборка PandaCode $ver (upstream: ``aicodeking/pandacode`` $env:UPSTREAM_TAG + словарь ``$env:GITHUB_REPOSITORY``).`n`nАвтообновление настроено на этот репозиторий.`n`n---`n`n"
+          $upstreamNotes = "releases/$ver.md"
+          if (Test-Path $upstreamNotes) {
+            $body = Get-Content $upstreamNotes -Raw
+          } else {
+            $body = "Upstream release $env:UPSTREAM_TAG."
+          }
+          Set-Content -Path $notesPath -Value ($header + $body) -Encoding UTF8
+
+          node scripts/release/updater-manifest.mjs "release/$ver" "$ver" "$notesPath"
+
+          $manifest = Get-Content "release/$ver/latest.json" -Raw | ConvertFrom-Json
+          if (-not $manifest.platforms.'windows-x86_64'.url.Contains($env:GITHUB_REPOSITORY)) {
+            throw "latest.json does not point to $env:GITHUB_REPOSITORY"
+          }
+          Get-Content "release/$ver/latest.json"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = (Get-Content upstream/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $tag = "v$ver"
+          $relDir = "upstream/release/$ver"
+          $notesPath = Join-Path $env:RUNNER_TEMP "notes.md"
+          $assets = @(
+            "$relDir/PandaCode-Windows-x64-setup.exe",
+            "$relDir/PandaCode-Windows-x64-setup.exe.sig",
+            "$relDir/PandaCode-Windows-x64-setup.exe.sha256",
+            "$relDir/latest.json"
+          )
+
+          $exists = $false
+          gh release view "$tag" -R "$env:GITHUB_REPOSITORY" *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload "$tag" @assets --clobber -R "$env:GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "PandaCode RU $ver" --notes-file "$notesPath" --latest -R "$env:GITHUB_REPOSITORY"
+          } else {
+            gh release create "$tag" @assets --title "PandaCode RU $ver" --notes-file "$notesPath" --latest -R "$env:GITHUB_REPOSITORY"
+          }
