@@ -27,7 +27,7 @@
   // UI labels inside these containers are rare; leaving them English is safer
   // than translating someone's code or a project name.
   const SKIP_SELECTOR = [
-    'pre', 'code', 'kbd', 'samp', 'textarea', 'select', 'option',
+    'pre', 'code', 'kbd', 'samp', 'textarea',
     'script', 'style', 'noscript',
     '.message', '.markdown', '.md',
     '.terminal', '.xterm', '.diff', '.code-block',
@@ -38,6 +38,10 @@
 
   const CYRILLIC = /[А-Яа-яЁё]/;
   const LATIN = /[A-Za-z]/;
+
+  function normalizeLookup(value) {
+    return value.replace(/\s+/g, ' ').replace(/[\u2018\u2019]/g, "'");
+  }
 
   let matcher = null;
   let observer = null;
@@ -98,12 +102,16 @@
       if (key.trim() !== key || key.length < 2) continue;
       if (!LATIN.test(key)) continue;
       exact.set(key, value);
+      const norm = normalizeLookup(key);
+      if (norm !== key && !exact.has(norm)) exact.set(norm, value);
     }
     const backendExact = new Map();
     for (const [key, value] of Object.entries(backend)) {
       if (key.trim() !== key || key.length < 2) continue;
       if (!LATIN.test(key)) continue;
       backendExact.set(key, value);
+      const norm = normalizeLookup(key);
+      if (norm !== key && !backendExact.has(norm)) backendExact.set(norm, value);
     }
     const patterns = [];
     // Templates are opt-in. Auto-compiling every "{0}" key made phrases such
@@ -112,7 +120,7 @@
     for (const key of patternKeys) {
       const value = ui[key];
       if (typeof value !== 'string') continue;
-      const compiled = compilePattern(key, value);
+      const compiled = compilePattern(normalizeLookup(key), value);
       if (compiled) patterns.push(compiled);
     }
     patterns.sort((a, b) => b.literal - a.literal);
@@ -149,16 +157,21 @@
     const cacheKey = (usePatterns ? 'u:' : 'e:') + text;
     if (matcher.cache.has(cacheKey)) return matcher.cache.get(cacheKey);
 
+    const normText = normalizeLookup(text);
     let result = null;
     if (matcher.exact.has(text)) {
       result = matcher.exact.get(text);
+    } else if (normText !== text && matcher.exact.has(normText)) {
+      result = matcher.exact.get(normText);
     } else if (matcher.backendExact.has(text)) {
       // A stable Rust error is an exact key; never let a broader UI template
       // (for example "Could not read {0}.") rewrite half of it.
       result = matcher.backendExact.get(text);
-    } else if (usePatterns && text.length <= 800 && !text.includes('\n')) {
+    } else if (normText !== text && matcher.backendExact.has(normText)) {
+      result = matcher.backendExact.get(normText);
+    } else if (usePatterns && normText.length <= 800) {
       for (const pattern of matcher.patterns) {
-        const match = pattern.regex.exec(text);
+        const match = pattern.regex.exec(normText);
         if (!match) continue;
         result = applyPattern(pattern, match);
         break;
@@ -195,7 +208,8 @@
     if (lastText.get(node) === value) return;
     const parent = node.parentElement;
     if (skipped(parent)) return;
-    const translated = translateString(value);
+    const exactOnly = Boolean(parent && parent.closest('select, option'));
+    const translated = translateString(value, !exactOnly);
     if (translated && translated !== value) {
       lastText.set(node, translated);
       node.nodeValue = translated;

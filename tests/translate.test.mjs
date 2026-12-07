@@ -27,6 +27,14 @@ test('leading and trailing whitespace is preserved', () => {
   assert.equal(ru.translate('\nNew task\n'), '\nНовая задача\n');
 });
 
+test('internal whitespace and curly apostrophes are normalized on lookup', () => {
+  assert.equal(ru.translate('New\n  task'), 'Новая задача');
+  assert.equal(
+    ru.translate("If PandaCode crashes, it restarts itself, pausing after repeated crashes. It won\u2019t restart if you force it to quit or the system ends it."),
+    ru.translate("If PandaCode crashes, it restarts itself, pausing after repeated crashes. It won't restart if you force it to quit or the system ends it."),
+  );
+});
+
 test('unknown strings fall back to null (English)', () => {
   assert.equal(ru.translate('A string that is not in the dictionary'), null);
   assert.equal(ru.translate('PandaCode'), null);
