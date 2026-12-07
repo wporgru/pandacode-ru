@@ -8,7 +8,7 @@
  *   node scripts/patch-tauri-conf.mjs <upstream-dir> <owner/repo> [pubkey-file]
  */
 import { readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,14 +24,21 @@ if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoSlug)) {
   process.exit(1);
 }
 
-const confPath = resolve(upstreamDir, 'src-tauri', 'tauri.conf.json');
+const upstreamAbs = resolve(upstreamDir);
+const confPath = resolve(upstreamAbs, 'src-tauri', 'tauri.conf.json');
 const conf = JSON.parse(readFileSync(confPath, 'utf8'));
 
-const injectPosix = join(packageRoot, 'src', 'inject.mjs').replaceAll('\\', '/');
+const injectAbs = join(packageRoot, 'src', 'inject.mjs');
+const injectRel = relative(upstreamAbs, injectAbs).replaceAll('\\', '/');
+const injectTarget = /\s/.test(injectRel) ? injectAbs.replaceAll('\\', '/') : injectRel;
+if (/\s/.test(injectTarget)) {
+  console.error(`Inject script path must not contain spaces on Windows cmd /C: ${injectTarget}`);
+  process.exit(1);
+}
 conf.build = conf.build ?? {};
 const baseBuildCmd = (conf.build.beforeBuildCommand || 'npm run build').trim();
 if (!baseBuildCmd.includes('inject.mjs')) {
-  conf.build.beforeBuildCommand = `${baseBuildCmd} && node "${injectPosix}" dist`;
+  conf.build.beforeBuildCommand = `${baseBuildCmd} && node ${injectTarget} dist`;
 }
 
 const pubkeyPath = pubkeyArg ? resolve(pubkeyArg) : join(packageRoot, 'updater-pubkey.txt');
