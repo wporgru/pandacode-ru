@@ -135,6 +135,14 @@ node tests/translate.test.mjs
    рабочую область монитора.
 3. **Готовый текст** для обоих случаев — в `docs/UPSTREAM.md`.
 
+## Участники (Contributors)
+
+- **[wporgru](https://github.com/wporgru)** — сборка и автообновления для Windows x64, сопровождение и доработка локализации.
+- **[PandaCode](https://github.com/aicodeking/pandacode)** — оригинальное приложение и релизная инфраструктура Tauri.
+- **Gemini 4 Neon** — аудит старого словаря, перевод недостающих строк `v0.3.173`, настройка шаблонов и улучшение `src/ru.js`.
+
+Базовый оверлей и первоначальный словарь основаны на [vokforever/pandacode-ru](https://github.com/vokforever/pandacode-ru) и upstream PR #176 ([hongkongkiwi/pandacode](https://github.com/hongkongkiwi/pandacode)).
+
 ## Лицензия
 
 Код пакета — MIT. Словарь собран из upstream-каталога PR #176
